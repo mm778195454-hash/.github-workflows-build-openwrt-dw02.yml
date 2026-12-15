@@ -1,0 +1,313 @@
+name: Build OpenWrt for Dongwon DW02-412H (128M)
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "تاغ أو فرع OpenWrt الرسمي (مثال: v25.12.2 أو openwrt-25.12)"
+        required: false
+        default: "v25.12.2"
+        type: string
+      clean_build:
+        description: "تفعيل وضع التنظيف الكامل (حذف الكاش وبناء من الصفر)"
+        required: false
+        default: false
+        type: boolean
+      create_release:
+        description: "إنشاء GitHub Release تلقائياً (يتطلب صلاحية contents: write)"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+env:
+  TARGET_PROFILE: dongwon_dw02-412h-128m
+  TARGET_DIR: bin/targets/ath79/nand
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 240
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Free up disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+          sudo apt-get clean
+          df -h
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            ack antlr3 asciidoc autoconf automake autopoint binutils bison \
+            build-essential bzip2 ccache clang cmake cpio curl device-tree-compiler \
+            ecj fastjar flex gawk gettext git gperf haveged help2man intltool \
+            libc6-dev-i386 libelf-dev libglib2.0-dev libgmp3-dev libltdl-dev \
+            libmpc-dev libmpfr-dev libncurses5-dev libncursesw5-dev libpython3-dev \
+            libreadline-dev libssl-dev libtool lrzsz mkisofs msmtp nano ninja-build \
+            p7zip p7zip-full patch pkgconf python3 python3-pyelftools python3-setuptools \
+            qemu-utils rsync scons squashfs-tools subversion swig texinfo uglifyjs \
+            upx-ucl unzip vim wget xmlto xxd zlib1g-dev
+
+      - name: Clone OpenWrt official source
+        run: |
+          git clone --depth 1 --branch "${{ inputs.tag || 'v25.12.2' }}" \
+            https://github.com/openwrt/openwrt.git openwrt
+          cd openwrt
+          echo "OPENWRT_COMMIT=$(git rev-parse --short HEAD)" >> "$GITHUB_ENV"
+
+      - name: Cache dl directory
+        if: ${{ !inputs.clean_build }}
+        uses: actions/cache@v4
+        with:
+          path: openwrt/dl
+          key: ${{ runner.os }}-openwrt-dl-${{ inputs.tag || 'v25.12.2' }}-${{ env.TARGET_PROFILE }}
+          restore-keys: |
+            ${{ runner.os }}-openwrt-dl-${{ inputs.tag || 'v25.12.2' }}-
+            ${{ runner.os }}-openwrt-dl-
+
+      - name: Clean build directory if requested
+        if: ${{ inputs.clean_build }}
+        run: |
+          cd openwrt
+          make dirclean || true
+
+      - name: Update and install feeds
+        run: |
+          cd openwrt
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Generate .config and verify target
+        run: |
+          cd openwrt
+          cat << 'EOF' > .config
+          CONFIG_TARGET_ath79=y
+          CONFIG_TARGET_ath79_nand=y
+          CONFIG_TARGET_ath79_nand_DEVICE_dongwon_dw02-412h-128m=y
+          CONFIG_PACKAGE_luci=y
+          CONFIG_PACKAGE_kmod-ath10k-ct=y
+          CONFIG_PACKAGE_ath10k-firmware-qca988x-ct=y
+          CONFIG_PACKAGE_ATH_USER_REGD=y
+          CONFIG_PACKAGE_iw=y
+          CONFIG_PACKAGE_iwinfo=y
+          CONFIG_PACKAGE_ethtool=y
+          CONFIG_PACKAGE_wireless-regdb=y
+          # CONFIG_KERNEL_CFG80211_REQUIRE_SIGNED_REGDB is not set
+          # CONFIG_KERNEL_CFG80211_USE_KERNEL_REGDB_KEYS is not set
+          EOF
+
+          make defconfig
+
+          echo "=== التحقق من بقاء الجهاز والحزم الأساسية في .config ==="
+          grep -E "DEVICE_${{ env.TARGET_PROFILE }}|PACKAGE_luci=|PACKAGE_kmod-ath10k-ct=|PACKAGE_ath10k-firmware-qca988x-ct=|ATH_USER_REGD|PACKAGE_iw=|PACKAGE_iwinfo=|PACKAGE_ethtool=|PACKAGE_wireless-regdb=|REGDB" .config
+
+          if ! grep -q "CONFIG_TARGET_ath79_nand_DEVICE_${{ env.TARGET_PROFILE }}=y" .config; then
+            echo "::error::فشل التحقق: الجهاز ${{ env.TARGET_PROFILE }} غير موجود في .config"
+            exit 1
+          fi
+
+      - name: Download packages in parallel
+        run: |
+          cd openwrt
+          make download -j$(nproc)
+          find dl -size -1024c -exec ls -l {} \;
+
+      - name: Create permanent SuperChannel patches (wireless-regdb + ath10k-ct)
+        run: |
+          cd openwrt
+
+          # 1) تجهيز وتوليد Patch رسمي لحزمة wireless-regdb (4990-5935 MHz)
+          make package/firmware/wireless-regdb/prepare V=s
+          python3 - << 'EOF'
+          import glob, os, re, subprocess, sys
+
+          db_files = glob.glob("build_dir/target-*/wireless-regdb-*/db.txt")
+          if not db_files:
+              print("::error::لم يتم العثور على db.txt", file=sys.stderr)
+              sys.exit(1)
+
+          db_path = db_files[0]
+          with open(db_path, "r", encoding="utf-8") as f:
+              orig = f.read()
+
+          target_countries = ["00", "BO", "US"]
+          custom_5g_rule = "\t(4990 - 5935 @ 160), (30)"
+
+          lines = orig.splitlines(keepends=True)
+          new_lines = []
+          in_target_block = False
+          injected_5g = False
+
+          for line in lines:
+              m = re.match(r"^country\s+([A-Z0-9]{2}):", line)
+              if m:
+                  if in_target_block and not injected_5g:
+                      new_lines.append(custom_5g_rule + "\n")
+                  in_target_block = m.group(1) in target_countries
+                  injected_5g = False
+                  new_lines.append(line)
+                  continue
+
+              if in_target_block:
+                  if line.strip() == "":
+                      if not injected_5g:
+                          new_lines.append(custom_5g_rule + "\n")
+                          injected_5g = True
+                      in_target_block = False
+                      new_lines.append(line)
+                      continue
+
+                  freq_match = re.match(r"^\s*\((\d+)\s*-\s*(\d+)\s*@", line)
+                  if freq_match and (int(freq_match.group(1)) >= 4900 or int(freq_match.group(2)) >= 5000):
+                      if not injected_5g:
+                          new_lines.append(custom_5g_rule + "\n")
+                          injected_5g = True
+                      continue
+
+              new_lines.append(line)
+
+          if in_target_block and not injected_5g:
+              new_lines.append(custom_5g_rule + "\n")
+
+          updated = "".join(new_lines)
+          orig_tmp = db_path + ".orig"
+          with open(orig_tmp, "w", encoding="utf-8") as f:
+              f.write(orig)
+          with open(db_path, "w", encoding="utf-8") as f:
+              f.write(updated)
+
+          os.makedirs("package/firmware/wireless-regdb/patches", exist_ok=True)
+          patch_file = "package/firmware/wireless-regdb/patches/999-superchannel.patch"
+          res = subprocess.run(["diff", "-u", "--label", "a/db.txt", "--label", "b/db.txt", orig_tmp, db_path], capture_output=True, text=True)
+          with open(patch_file, "w", encoding="utf-8") as f:
+              f.write(res.stdout)
+
+          print("=== تم إنشاء باتش wireless-regdb ===")
+          print(res.stdout[:2000])
+          EOF
+          make package/firmware/wireless-regdb/clean V=s
+
+          # 2) تجهيز وتوليد Patch رسمي لتعريف ath10k-ct لإضافة قنوات 5000-5925 بخطوة 5 MHz
+          make package/kernel/ath10k-ct/prepare V=s
+          python3 - << 'EOF'
+          import glob, os, re, subprocess, sys
+
+          c_files = glob.glob("build_dir/target-*/linux-*/ath10k-ct-*/**/core.c", recursive=True)
+          target_c = None
+          for cf in c_files:
+              with open(cf, "r", encoding="utf-8", errors="ignore") as f:
+                  if "ath10k_5ghz_channels" in f.read():
+                      target_c = cf
+                      break
+
+          if not target_c:
+              print("::error::لم يتم العثور على ath10k_5ghz_channels داخل core.c", file=sys.stderr)
+              sys.exit(1)
+
+          with open(target_c, "r", encoding="utf-8") as f:
+              orig = f.read()
+
+          m_block = re.search(r"(ath10k_5ghz_channels\s*\[\s*\]\s*=\s*\{)(.*?)(\};)", orig, re.S)
+          block_body = m_block.group(2)
+
+          m_sample = re.search(r"CHAN5G\(\s*(\d+)\s*,\s*(\d+)([^)]*)\)", block_body)
+          if not m_sample:
+              print("::error::لم يتم العثور على CHAN5G داخل ath10k_5ghz_channels", file=sys.stderr)
+              sys.exit(1)
+
+          chan_first = int(m_sample.group(1)) < 1000
+          extra_arg = m_sample.group(3).rstrip()
+
+          existing_freqs = set(
+              int(x) for x in re.findall(
+                  r"CHAN5G\(\s*\d+\s*,\s*(\d+)" if chan_first else r"CHAN5G\(\s*(\d+)\s*,\s*\d+",
+                  block_body
+              )
+          )
+
+          add_lines = []
+          for freq in range(5000, 5930, 5):
+              if freq in existing_freqs:
+                  continue
+              ch = 201 if freq == 5000 else (freq - 5000) // 5
+              if chan_first:
+                  add_lines.append(f"\tCHAN5G({ch}, {freq}{extra_arg}),")
+              else:
+                  add_lines.append(f"\tCHAN5G({freq}, {ch}{extra_arg}),")
+
+          new_body = block_body.rstrip() + "\n" + "\n".join(add_lines) + "\n"
+          updated = orig[:m_block.start(2)] + new_body + orig[m_block.end(2):]
+
+          orig_tmp = target_c + ".orig"
+          with open(orig_tmp, "w", encoding="utf-8") as f:
+              f.write(orig)
+          with open(target_c, "w", encoding="utf-8") as f:
+              f.write(updated)
+
+          rel_path = os.path.relpath(target_c, start=glob.glob("build_dir/target-*/linux-*/ath10k-ct-*")[0])
+          os.makedirs("package/kernel/ath10k-ct/patches", exist_ok=True)
+          patch_file = "package/kernel/ath10k-ct/patches/999-superchannel-5ghz.patch"
+          res = subprocess.run(["diff", "-u", "--label", f"a/{rel_path}", "--label", f"b/{rel_path}", orig_tmp, target_c], capture_output=True, text=True)
+          with open(patch_file, "w", encoding="utf-8") as f:
+              f.write(res.stdout)
+
+          print(f"=== تم إنشاء باتش ath10k-ct SuperChannel (5000-5925 @ 5MHz): {len(add_lines)} قناة مضافة ===")
+          print(res.stdout[:2000])
+          EOF
+          make package/kernel/ath10k-ct/clean V=s
+
+      - name: Build firmware
+        run: |
+          cd openwrt
+          make -j$(nproc) || make -j1 V=s
+
+      - name: Sanity Check output files
+        id: sanity
+        run: |
+          cd openwrt
+          ls -lah "${{ env.TARGET_DIR }}"
+          SYSUPGRADE_COUNT=$(find "${{ env.TARGET_DIR }}" -maxdepth 1 -type f -name "*${{ env.TARGET_PROFILE }}*sysupgrade*" | wc -l)
+          if [ "$SYSUPGRADE_COUNT" -eq 0 ]; then
+            echo "::error::لم يتم العثور على ملف sysupgrade للجهاز ${{ env.TARGET_PROFILE }}"
+            exit 1
+          fi
+          if [ ! -f "${{ env.TARGET_DIR }}/sha256sums" ]; then
+            echo "::error::ملف sha256sums غير موجود"
+            exit 1
+          fi
+          echo "=== تم التحقق بنجاح من الملفات الناتجة ==="
+          find "${{ env.TARGET_DIR }}" -maxdepth 1 -type f -name "*${{ env.TARGET_PROFILE }}*" -print
+
+      - name: Stage artifacts
+        run: |
+          mkdir -p artifacts_out
+          cp openwrt/${{ env.TARGET_DIR }}/*${{ env.TARGET_PROFILE }}* artifacts_out/
+          cp openwrt/${{ env.TARGET_DIR }}/sha256sums artifacts_out/
+          cp openwrt/.config artifacts_out/config.buildinfo
+          ls -lah artifacts_out
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: openwrt-${{ env.TARGET_PROFILE }}-${{ inputs.tag || 'v25.12.2' }}-${{ env.OPENWRT_COMMIT }}
+          path: artifacts_out/
+          retention-days: 30
+
+      - name: Create GitHub Release (Optional)
+        if: ${{ inputs.create_release }}
+        uses: softprops/action-gh-release@v2
+        continue-on-error: true
+        with:
+          tag_name: "${{ inputs.tag || 'v25.12.2' }}-${{ env.OPENWRT_COMMIT }}"
+          name: "OpenWrt ${{ env.TARGET_PROFILE }} (${{ inputs.tag || 'v25.12.2' }})"
+          body: |
+            بناء مخصص لجهاز **Dongwon DW02-412H (128M)** (`ath79/nand`) على OpenWrt الرسمي مع تفعيل `ATH_USER_REGD` وSuperChannel (`5000-5925 MHz` بخطوة `5 MHz`).
+          files: |
+            artifacts_out/*
